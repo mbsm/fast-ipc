@@ -9,13 +9,15 @@ SRC    = benchmark.cpp
 
 all: $(TARGET)
 
-$(TARGET): $(SRC) BenchmarkMessage.hpp ../fast_ipc.hpp ../fast_ipc_shm_transport.hpp
+$(TARGET): $(SRC) BenchmarkMessage.hpp ../fast_ipc.hpp ../fast_ipc_shm_transport.hpp ../fast_ipc_shm_futex_transport.hpp
 	$(CXX) $(CXXFLAGS) $(UMSG_INC) $(SRC) -o $(TARGET) $(LDFLAGS)
 
 clean:
 	rm -f $(TARGET)
 	rm -f /dev/shm/fast_ipc.*
+	rm -f /dev/shm/fast_ipc_futex.*
 	rm -f /tmp/fast_ipc.*.lock
+	rm -f /tmp/fast_ipc_futex.*.lock
 
 run-pub:
 	./$(TARGET) pub bench 10

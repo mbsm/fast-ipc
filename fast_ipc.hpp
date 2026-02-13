@@ -77,8 +77,13 @@ namespace FastIPC
                                  size_t max_buffered) = 0;
 
         /// File descriptor that becomes readable when new data arrives.
-        /// Returns -1 if blocking is not supported (poll will busy-wait).
+        /// Returns -1 if not supported (use waitForData() instead).
         virtual int waitableFd(const std::string &topic) = 0;
+
+        /// Block until at least one subscribed topic has data, or timeout.
+        /// Default: immediate return (no blocking). Override for fd-less
+        /// transports (e.g. futex-based).  Returns true if data may be ready.
+        virtual bool waitForData(int /*timeout_ms*/) { return false; }
 
         /// Release all resources for a topic.
         virtual void close(const std::string &topic) = 0;
@@ -364,9 +369,12 @@ namespace FastIPC
                     pfds.push_back({fd, POLLIN, 0});
                 }
             }
+
+            // fd-less path (e.g. futex transport): delegate blocking to transport.
             if (pfds.empty())
             {
-                return 0;
+                transport_->waitForData(timeout_ms);
+                return dispatchAll();
             }
 
             const int ret = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), timeout_ms);
@@ -456,6 +464,7 @@ namespace FastIPC
 
 // ── Default transport ───────────────────────────────────────────────────────
 #include "fast_ipc_shm_transport.hpp"
+#include "fast_ipc_shm_futex_transport.hpp"
 
 namespace FastIPC
 {
@@ -472,6 +481,10 @@ namespace FastIPC
         if (scheme == "shm")
         {
             return std::make_unique<ShmTransport>();
+        }
+        if (scheme == "shm_futex")
+        {
+            return std::make_unique<ShmFutexTransport>();
         }
 
         throw std::invalid_argument("Unknown transport: '" + scheme + "'");

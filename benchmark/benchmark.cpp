@@ -2,8 +2,8 @@
 // FastIPC Benchmark — pub/sub latency & throughput measurement
 //
 // Usage:
-//   ./benchmark pub <topic> [duration_sec]
-//   ./benchmark sub <topic> [duration_sec]
+//   ./benchmark pub <topic> [duration_sec] [transport]
+//   ./benchmark sub <topic> [duration_sec] [transport]
 // ============================================================================
 
 #include "../fast_ipc.hpp"
@@ -20,6 +20,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+static std::string g_transport = "shm";
 
 static std::atomic<bool> g_running{true};
 
@@ -115,7 +117,7 @@ static void runPublisher(const std::string &topic, uint64_t dur_s)
 {
     using namespace std::chrono;
 
-    FastIPC::IPC ipc("shm");
+    FastIPC::IPC ipc(g_transport);
     BenchmarkMessage msg{};
 
     uint64_t count = 0;
@@ -181,7 +183,7 @@ static void runSubscriber(const std::string &topic, uint64_t dur_s)
     // Slight delay so publisher creates the shm first.
     std::this_thread::sleep_for(milliseconds(100));
 
-    FastIPC::IPC ipc("shm");
+    FastIPC::IPC ipc(g_transport);
     Listener listener;
 
     ipc.subscribe(topic, &Listener::onMessage, &listener);
@@ -230,18 +232,21 @@ int main(int argc, char **argv)
     if (argc < 3)
     {
         std::cerr << "Usage: " << argv[0]
-                  << " <pub|sub> <topic> [duration_sec]\n";
+                  << " <pub|sub> <topic> [duration_sec] [transport]\n";
         return 1;
     }
 
     std::string mode = argv[1];
     std::string topic = argv[2];
     uint64_t dur = (argc > 3) ? std::stoull(argv[3]) : 10;
+    if (argc > 4)
+        g_transport = argv[4];
 
     std::cout << "FastIPC Benchmark\n"
               << "Mode:    " << mode << "\n"
               << "Topic:   " << topic << "\n"
               << "Dur:     " << dur << " s\n"
+              << "Xport:   " << g_transport << "\n"
               << "Ring:    4096 slots\n"
               << "Msg:     " << BenchmarkMessage::kPayloadSize << " B\n\n";
 
