@@ -63,10 +63,10 @@ namespace FastIPC
             // Collect topic names first (close() mutates states_).
             std::vector<std::string> names;
             names.reserve(states_.size());
-            for (auto &[n, _] : states_)
+            for (const auto &[n, _] : states_)
                 names.push_back(n);
-            for (auto &n : names)
-                close(n);
+            for (const auto &n : names)
+                closeImpl(n);
         }
 
         ShmTransport(const ShmTransport &) = delete;
@@ -265,7 +265,10 @@ namespace FastIPC
 
         // ── close ───────────────────────────────────────────────────────────────
 
-        void close(const std::string &topic) override
+        void close(const std::string &topic) override { closeImpl(topic); }
+
+    private:
+        void closeImpl(const std::string &topic)
         {
             auto it = states_.find(topic);
             if (it == states_.end())
@@ -387,7 +390,7 @@ namespace FastIPC
                 return result;
 
             const std::string prefix = "fast_ipc.";
-            struct dirent *ent;
+            const struct dirent *ent;
             while ((ent = ::readdir(dir)) != nullptr)
             {
                 std::string name = ent->d_name;
@@ -444,7 +447,7 @@ namespace FastIPC
             return reinterpret_cast<ShmControlHeader *>(st.map_ptr);
         }
 
-        static uint8_t *slotPtr(TopicState &st, uint32_t index)
+        static uint8_t *slotPtr(const TopicState &st, uint32_t index)
         {
             return static_cast<uint8_t *>(st.map_ptr) + sizeof(ShmControlHeader) + static_cast<size_t>(index) * st.slot_size;
         }

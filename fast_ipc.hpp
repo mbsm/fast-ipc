@@ -154,12 +154,12 @@ namespace FastIPC
         {
             // Collect unique topics then close each once.
             std::vector<std::string> to_close;
-            for (auto &[topic, _] : subs_by_topic_)
+            for (const auto &[topic, _] : subs_by_topic_)
                 to_close.push_back(topic);
-            for (auto &[topic, _] : pub_topics_)
+            for (const auto &[topic, _] : pub_topics_)
                 if (subs_by_topic_.find(topic) == subs_by_topic_.end())
                     to_close.push_back(topic);
-            for (auto &topic : to_close)
+            for (const auto &topic : to_close)
                 transport_->close(topic);
         }
 
@@ -177,8 +177,7 @@ namespace FastIPC
                 if (!transport_->openPublisher(topic, Msg::kMsgHash,
                                                static_cast<uint32_t>(Msg::kPayloadSize), ring_size_))
                     return false;
-                pub_topics_[topic] = {Msg::kMsgHash,
-                                      static_cast<uint32_t>(Msg::kPayloadSize), 0};
+                pub_topics_[topic] = {static_cast<uint32_t>(Msg::kPayloadSize), 0};
             }
 
             uint8_t buf[Msg::kPayloadSize];
@@ -226,7 +225,7 @@ namespace FastIPC
             queue_caps_[topic] = capacity;
             auto it = subs_by_topic_.find(topic);
             if (it != subs_by_topic_.end())
-                for (auto &sub : it->second)
+                for (const auto &sub : it->second)
                     sub->queue_capacity = capacity;
         }
 
@@ -257,7 +256,7 @@ namespace FastIPC
                 TopicStats s{};
                 auto ti = transport_->info(topic);
                 s.messages_published = ti ? ti->write_pos : 0;
-                for (auto &sub : it->second)
+                for (const auto &sub : it->second)
                 {
                     s.messages_received += sub->messages_received;
                     s.messages_lost += sub->messages_lost;
@@ -284,7 +283,6 @@ namespace FastIPC
     private:
         struct PubInfo
         {
-            uint32_t msg_hash;
             uint32_t slot_size;
             uint64_t messages_published;
         };
@@ -357,7 +355,7 @@ namespace FastIPC
                 {
                     uint64_t skipped = transport_->skipOld(topic, cap);
                     if (skipped > 0)
-                        for (auto &sub : subs)
+                        for (const auto &sub : subs)
                             sub->messages_dropped += skipped;
                 }
 
@@ -374,10 +372,10 @@ namespace FastIPC
                         break;
 
                     if (lost > 0)
-                        for (auto &sub : subs)
+                        for (const auto &sub : subs)
                             sub->messages_lost += lost;
 
-                    for (auto &sub : subs)
+                    for (const auto &sub : subs)
                         sub->dispatch(read_buf_.data(), bytes);
 
                     ++dispatched;
