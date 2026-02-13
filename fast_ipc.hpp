@@ -48,7 +48,12 @@ namespace FastIPC
 
     struct Transport
     {
+        Transport() = default;
         virtual ~Transport() = default;
+        Transport(const Transport &) = delete;
+        Transport &operator=(const Transport &) = delete;
+        Transport(Transport &&) = delete;
+        Transport &operator=(Transport &&) = delete;
 
         virtual bool openPublisher(const std::string &topic, uint32_t msg_hash,
                                    uint32_t slot_size, uint32_t ring_size) = 0;
@@ -85,6 +90,9 @@ namespace FastIPC
         virtual std::vector<std::string> topics() = 0;
     };
 
+    /// Default number of ring-buffer slots (must be power of two).
+    static constexpr uint32_t kDefaultRingSize = 4096;
+
     // Forward declaration — defined after ShmTransport #include at end of file.
     std::unique_ptr<Transport> createTransport(const std::string &provider);
 
@@ -104,7 +112,15 @@ namespace FastIPC
             uint64_t messages_dropped = 0;
 
             virtual ~SubscriptionBase() = default;
+            SubscriptionBase(const SubscriptionBase &) = delete;
+            SubscriptionBase &operator=(const SubscriptionBase &) = delete;
+            SubscriptionBase(SubscriptionBase &&) = delete;
+            SubscriptionBase &operator=(SubscriptionBase &&) = delete;
+
             virtual void dispatch(const uint8_t *data, size_t len) = 0;
+
+        protected:
+            SubscriptionBase() = default;
         };
 
         template <typename Msg, typename T>
@@ -113,10 +129,11 @@ namespace FastIPC
             void (T::*callback)(const Msg &);
             T *obj;
 
-            Subscription(const std::string &t, void (T::*cb)(const Msg &), T *o)
-                : callback(cb), obj(o)
+            Subscription(const std::string &topic_name,
+                         void (T::*cb)(const Msg &), T *target)
+                : callback(cb), obj(target)
             {
-                topic = t;
+                topic = topic_name;
                 msg_hash = Msg::kMsgHash;
                 slot_size = static_cast<uint32_t>(Msg::kPayloadSize);
             }
@@ -141,12 +158,15 @@ namespace FastIPC
     {
     public:
         /// Construct with a provider string (default: "shm").
-        /// ring_size must be a power of two (default: 4096 slots).
-        explicit IPC(const std::string &provider = "shm", uint32_t ring_size = 4096)
+        /// ring_size must be a power of two (default: kDefaultRingSize slots).
+        explicit IPC(const std::string &provider = "shm",
+                     uint32_t ring_size = kDefaultRingSize)
             : ring_size_(ring_size)
         {
             if (ring_size_ == 0 || (ring_size_ & (ring_size_ - 1)) != 0)
+            {
                 throw std::invalid_argument("ring_size must be a power of two");
+            }
             transport_ = createTransport(provider);
         }
 
@@ -154,17 +174,28 @@ namespace FastIPC
         {
             // Collect unique topics then close each once.
             std::vector<std::string> to_close;
+            to_close.reserve(subs_by_topic_.size() + pub_topics_.size());
             for (const auto &[topic, _] : subs_by_topic_)
+            {
                 to_close.push_back(topic);
+            }
             for (const auto &[topic, _] : pub_topics_)
+            {
                 if (subs_by_topic_.find(topic) == subs_by_topic_.end())
+                {
                     to_close.push_back(topic);
+                }
+            }
             for (const auto &topic : to_close)
+            {
                 transport_->close(topic);
+            }
         }
 
         IPC(const IPC &) = delete;
         IPC &operator=(const IPC &) = delete;
+        IPC(IPC &&) = delete;
+        IPC &operator=(IPC &&) = delete;
 
         // ── Publish ─────────────────────────────────────────────────────────────
 
@@ -176,16 +207,22 @@ namespace FastIPC
             {
                 if (!transport_->openPublisher(topic, Msg::kMsgHash,
                                                static_cast<uint32_t>(Msg::kPayloadSize), ring_size_))
+                {
                     return false;
+                }
                 pub_topics_[topic] = {static_cast<uint32_t>(Msg::kPayloadSize), 0};
             }
 
             uint8_t buf[Msg::kPayloadSize];
             umsg::bufferSpan span{buf, Msg::kPayloadSize};
             if (!msg.encode(span))
+            {
                 return false;
+            }
             if (!transport_->write(topic, buf, span.length))
+            {
                 return false;
+            }
 
             ++pub_topics_[topic].messages_published;
             return true;
@@ -204,14 +241,18 @@ namespace FastIPC
             // Apply pre-set queue capacity.
             auto cap_it = queue_caps_.find(topic);
             if (cap_it != queue_caps_.end())
+            {
                 sub->queue_capacity = cap_it->second;
+            }
 
             // Open subscriber on transport (first time per topic).
             if (subs_by_topic_.find(topic) == subs_by_topic_.end())
             {
                 if (!transport_->openSubscriber(topic, Msg::kMsgHash,
                                                 static_cast<uint32_t>(Msg::kPayloadSize), ring_size_))
+                {
                     return false;
+                }
             }
 
             subs_by_topic_[topic].push_back(std::move(sub));
@@ -225,8 +266,12 @@ namespace FastIPC
             queue_caps_[topic] = capacity;
             auto it = subs_by_topic_.find(topic);
             if (it != subs_by_topic_.end())
+            {
                 for (const auto &sub : it->second)
+                {
                     sub->queue_capacity = capacity;
+                }
+            }
         }
 
         // ── Poll ────────────────────────────────────────────────────────────────
@@ -303,32 +348,40 @@ namespace FastIPC
         size_t pollImpl(int timeout_ms)
         {
             // Non-blocking pass.
-            size_t n = dispatchAll();
+            const size_t n = dispatchAll();
             if (n > 0 || timeout_ms == 0)
+            {
                 return n;
+            }
 
             // Collect waitable fds from all subscribed topics.
             std::vector<struct pollfd> pfds;
             for (auto &[topic, _] : subs_by_topic_)
             {
-                int fd = transport_->waitableFd(topic);
+                const int fd = transport_->waitableFd(topic);
                 if (fd >= 0)
+                {
                     pfds.push_back({fd, POLLIN, 0});
+                }
             }
             if (pfds.empty())
+            {
                 return 0;
+            }
 
-            int ret = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()),
-                             timeout_ms);
+            const int ret = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), timeout_ms);
             if (ret <= 0)
+            {
                 return 0; // timeout or error
+            }
 
             // Drain signaled pipe fds.
+            static constexpr size_t kPipeDrainBufSize = 256;
             for (auto &pfd : pfds)
             {
-                if (pfd.revents & POLLIN)
+                if ((pfd.revents & POLLIN) != 0)
                 {
-                    uint8_t tmp[256];
+                    uint8_t tmp[kPipeDrainBufSize];
                     while (::read(pfd.fd, tmp, sizeof(tmp)) > 0)
                     {
                     }
@@ -345,38 +398,54 @@ namespace FastIPC
             for (auto &[topic, subs] : subs_by_topic_)
             {
                 if (subs.empty())
+                {
                     continue;
+                }
 
-                uint32_t slot_sz = subs[0]->slot_size;
-                size_t cap = subs[0]->queue_capacity;
+                const uint32_t slot_sz = subs[0]->slot_size;
+                const size_t cap = subs[0]->queue_capacity;
 
                 // Fast-forward if queue capacity is set.
                 if (cap > 0)
                 {
-                    uint64_t skipped = transport_->skipOld(topic, cap);
+                    const uint64_t skipped = transport_->skipOld(topic, cap);
                     if (skipped > 0)
+                    {
                         for (const auto &sub : subs)
+                        {
                             sub->messages_dropped += skipped;
+                        }
+                    }
                 }
 
                 // Ensure read buffer is large enough.
                 if (read_buf_.size() < slot_sz)
+                {
                     read_buf_.resize(slot_sz);
+                }
 
                 uint64_t lost = 0;
                 for (;;)
                 {
-                    size_t bytes = transport_->read(
+                    const size_t bytes = transport_->read(
                         topic, read_buf_.data(), slot_sz, lost);
                     if (bytes == 0)
+                    {
                         break;
+                    }
 
                     if (lost > 0)
+                    {
                         for (const auto &sub : subs)
+                        {
                             sub->messages_lost += lost;
+                        }
+                    }
 
                     for (const auto &sub : subs)
+                    {
                         sub->dispatch(read_buf_.data(), bytes);
+                    }
 
                     ++dispatched;
                 }
@@ -398,10 +467,14 @@ namespace FastIPC
         std::string scheme = provider;
         auto pos = provider.find("://");
         if (pos != std::string::npos)
+        {
             scheme = provider.substr(0, pos);
+        }
 
         if (scheme == "shm")
+        {
             return std::make_unique<ShmTransport>();
+        }
 
         throw std::invalid_argument("Unknown transport: '" + scheme + "'");
     }

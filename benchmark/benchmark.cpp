@@ -84,23 +84,27 @@ struct LatencyStats
         }
         double sd = std::sqrt(var / s.size());
 
+        // Convert ns → µs
+        auto toUs = [](double ns)
+        { return ns / 1000.0; };
+
         auto pct = [&](double p)
         {
             size_t i = static_cast<size_t>(p * s.size());
             return s[std::min(i, s.size() - 1)];
         };
 
-        std::cout << "\n=== Latency (ns) ===\n"
+        std::cout << "\n=== Latency (us) ===\n"
                   << "Samples: " << s.size() << "\n"
-                  << "Min:     " << s.front() << "\n"
-                  << "P50:     " << pct(0.50) << "\n"
-                  << "P90:     " << pct(0.90) << "\n"
-                  << "P99:     " << pct(0.99) << "\n"
-                  << "P99.9:   " << pct(0.999) << "\n"
-                  << "Max:     " << s.back() << "\n"
-                  << "Avg:     " << std::fixed << std::setprecision(0)
-                  << avg << "\n"
-                  << "StdDev:  " << sd << "\n";
+                  << std::fixed << std::setprecision(2)
+                  << "Min:     " << toUs(s.front()) << "\n"
+                  << "P50:     " << toUs(pct(0.50)) << "\n"
+                  << "P90:     " << toUs(pct(0.90)) << "\n"
+                  << "P99:     " << toUs(pct(0.99)) << "\n"
+                  << "P99.9:   " << toUs(pct(0.999)) << "\n"
+                  << "Max:     " << toUs(s.back()) << "\n"
+                  << "Avg:     " << toUs(avg) << "\n"
+                  << "StdDev:  " << toUs(sd) << "\n";
     }
 };
 
