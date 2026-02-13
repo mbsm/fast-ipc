@@ -1,335 +1,411 @@
 #pragma once
-#include <atomic>
-#include <cstddef>
-#include <type_traits>
-#include <functional>
-#include <string>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <cerrno>
+// ============================================================================
+// FastIPC — Header-only C++17 pub/sub with pluggable transports
+// Core: IPC class, Transport interface, type-erased subscriptions
+// ============================================================================
+
+#include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <functional>
+#include <memory>
+#include <optional>
 #include <stdexcept>
-#include <thread>
-#include <chrono>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include <poll.h>
+#include <unistd.h>
+
+#include <umsg/marshalling.hpp>
 
 namespace FastIPC
 {
 
-    constexpr uint64_t kMagic = 0xFA571DC00000001ull; // Changed 'P' to 'D'
-    constexpr uint32_t kVersion = 1;
+    // ── Data structures ─────────────────────────────────────────────────────────
 
-    // Normalize shm name: ensure it starts with '/'
-    inline std::string normalizeShmName(const std::string &name)
-    {
-        if (name.empty())
-        {
-            throw std::invalid_argument("shm name cannot be empty");
-        }
-        return (name[0] == '/') ? name : ("/" + name);
-    }
-
-    // Control header placed at the start of shared memory
-    struct alignas(64) ControlHeader
-    {
-        std::atomic<uint64_t> magic{0};
-        uint32_t version{0};
-        uint32_t ring_size{0};
-        uint32_t payload_size{0};
-        std::atomic<int32_t> publisher_pid{0};
-        std::atomic<uint64_t> refs{0};
-        std::atomic<uint64_t> pos{0};
-        char pad[64 - sizeof(std::atomic<uint64_t>) - 2 * sizeof(uint32_t) - sizeof(uint32_t) - sizeof(std::atomic<int32_t>) - sizeof(std::atomic<uint64_t>) - sizeof(std::atomic<uint64_t>)];
-    };
-
-    /**
-     * Ring buffer that supports only appending data.
-     * If it gets full, it will overwrite the oldest data.
-     * Size must be a power of two.
-     * Single writer, multiple readers; each reader tracks its own read position.
-     */
-    template <typename T, size_t Size>
-    struct AppendRingBuffer
-    {
-        static_assert((Size & (Size - 1)) == 0, "Size must be a power of two");
-        static_assert(std::is_trivially_copyable_v<T>, "T must be trivially copyable");
-
-        T buffer[Size];
-    };
-
-    // Shared memory layout: ControlHeader followed by AppendRingBuffer
-    template <typename T, size_t Size>
-    struct ShmLayout
-    {
-        ControlHeader header;
-        AppendRingBuffer<T, Size> ring;
-    };
-
-    // Forward declarations
-    template <typename T, size_t Size>
-    ShmLayout<T, Size> *createOrOpenRingBuffer(const std::string &name);
-
-    template <typename T, size_t Size>
-    void closeRingBuffer(const std::string &name, ShmLayout<T, Size> *layout);
-
-    /**
-     * Publisher
-     */
-    template <typename T, size_t Size = 1024>
-    struct Publisher
+    struct TopicInfo
     {
         std::string name;
-        ShmLayout<T, Size> *layout{nullptr};
-
-        explicit Publisher(std::string n)
-            : name(normalizeShmName(std::move(n)))
-        {
-            layout = createOrOpenRingBuffer<T, Size>(name);
-
-            // Claim publisher role
-            int32_t expected = 0;
-            pid_t pid = ::getpid();
-            if (!layout->header.publisher_pid.compare_exchange_strong(
-                    expected, static_cast<int32_t>(pid),
-                    std::memory_order_acq_rel, std::memory_order_acquire))
-            {
-                // Already claimed
-                layout->header.refs.fetch_sub(1, std::memory_order_acq_rel);
-                throw std::runtime_error("Publisher already exists (pid=" + std::to_string(expected) + ")");
-            }
-        }
-
-        ~Publisher()
-        {
-            if (!layout)
-                return;
-
-            // Release publisher role
-            int32_t expected = static_cast<int32_t>(::getpid());
-            layout->header.publisher_pid.compare_exchange_strong(
-                expected, 0, std::memory_order_acq_rel);
-
-            uint64_t prev = layout->header.refs.fetch_sub(1, std::memory_order_acq_rel);
-            if (prev == 1)
-            {
-                closeRingBuffer<T, Size>(name, layout);
-            }
-        }
-
-        Publisher(const Publisher &) = delete;
-        Publisher &operator=(const Publisher &) = delete;
-
-        void publish(const T &item)
-        {
-            uint64_t s = layout->header.pos.load(std::memory_order_relaxed);
-            layout->ring.buffer[s & (Size - 1)] = item;
-            layout->header.pos.store(s + 1, std::memory_order_release);
-        }
+        uint32_t msg_hash = 0;
+        uint32_t ring_size = 0;
+        uint32_t slot_size = 0;
+        uint64_t write_pos = 0;
+        int32_t publisher_pid = 0;
+        bool publisher_alive = false;
     };
 
-    /**
-     * Subscriber
-     */
-    template <typename T, size_t Size = 1024>
-    struct Subscriber
+    struct TopicStats
     {
-        std::string name;
-        ShmLayout<T, Size> *layout{nullptr};
-        std::function<void(const T &)> callback;
-        uint64_t readPos{0};
-        uint64_t lostCount{0};
+        uint64_t messages_published = 0;
+        uint64_t messages_received = 0;
+        uint64_t messages_lost = 0;
+        uint64_t messages_dropped = 0;
+    };
 
-        explicit Subscriber(std::string n)
-            : name(normalizeShmName(std::move(n)))
+    // ── Transport interface ─────────────────────────────────────────────────────
+
+    struct Transport
+    {
+        virtual ~Transport() = default;
+
+        virtual bool openPublisher(const std::string &topic, uint32_t msg_hash,
+                                   uint32_t slot_size, uint32_t ring_size) = 0;
+
+        virtual bool openSubscriber(const std::string &topic, uint32_t msg_hash,
+                                    uint32_t slot_size, uint32_t ring_size) = 0;
+
+        /// Write encoded payload to a topic. Returns true on success.
+        virtual bool write(const std::string &topic,
+                           const uint8_t *data, size_t len) = 0;
+
+        /// Read next encoded payload (non-blocking). Returns bytes read (0 = none).
+        /// Sets `lost` to the number of messages missed since last read.
+        virtual size_t read(const std::string &topic,
+                            uint8_t *buf, size_t buf_size,
+                            uint64_t &lost) = 0;
+
+        /// Fast-forward read position so at most `max_buffered` messages remain.
+        /// Returns the number of messages skipped (dropped).
+        virtual uint64_t skipOld(const std::string &topic,
+                                 size_t max_buffered) = 0;
+
+        /// File descriptor that becomes readable when new data arrives.
+        /// Returns -1 if blocking is not supported (poll will busy-wait).
+        virtual int waitableFd(const std::string &topic) = 0;
+
+        /// Release all resources for a topic.
+        virtual void close(const std::string &topic) = 0;
+
+        /// Introspection: topic metadata (nullopt if topic doesn't exist).
+        virtual std::optional<TopicInfo> info(const std::string &topic) = 0;
+
+        /// Discovery: list all active topic names visible to this transport.
+        virtual std::vector<std::string> topics() = 0;
+    };
+
+    // Forward declaration — defined after ShmTransport #include at end of file.
+    std::unique_ptr<Transport> createTransport(const std::string &provider);
+
+    // ── Type-erased subscription ────────────────────────────────────────────────
+
+    namespace detail
+    {
+
+        struct SubscriptionBase
         {
-            layout = createOrOpenRingBuffer<T, Size>(name);
-            // Start at current tail by default (no history)
-            readPos = layout->header.pos.load(std::memory_order_acquire);
+            std::string topic;
+            uint32_t msg_hash = 0;
+            uint32_t slot_size = 0;
+            size_t queue_capacity = 0;
+            uint64_t messages_received = 0;
+            uint64_t messages_lost = 0;
+            uint64_t messages_dropped = 0;
+
+            virtual ~SubscriptionBase() = default;
+            virtual void dispatch(const uint8_t *data, size_t len) = 0;
+        };
+
+        template <typename Msg, typename T>
+        struct Subscription : SubscriptionBase
+        {
+            void (T::*callback)(const Msg &);
+            T *obj;
+
+            Subscription(const std::string &t, void (T::*cb)(const Msg &), T *o)
+                : callback(cb), obj(o)
+            {
+                topic = t;
+                msg_hash = Msg::kMsgHash;
+                slot_size = static_cast<uint32_t>(Msg::kPayloadSize);
+            }
+
+            void dispatch(const uint8_t *data, size_t len) override
+            {
+                Msg msg{};
+                umsg::bufferSpan span{const_cast<uint8_t *>(data), len};
+                if (msg.decode(span))
+                {
+                    (obj->*callback)(msg);
+                    ++messages_received;
+                }
+            }
+        };
+
+    } // namespace detail
+
+    // ── IPC class ───────────────────────────────────────────────────────────────
+
+    class IPC
+    {
+    public:
+        /// Construct with a provider string (default: "shm").
+        /// ring_size must be a power of two (default: 4096 slots).
+        explicit IPC(const std::string &provider = "shm", uint32_t ring_size = 4096)
+            : ring_size_(ring_size)
+        {
+            if (ring_size_ == 0 || (ring_size_ & (ring_size_ - 1)) != 0)
+                throw std::invalid_argument("ring_size must be a power of two");
+            transport_ = createTransport(provider);
         }
 
-        ~Subscriber()
+        ~IPC()
         {
-            if (!layout)
-                return;
-            uint64_t prev = layout->header.refs.fetch_sub(1, std::memory_order_acq_rel);
-            if (prev == 1)
-            {
-                closeRingBuffer<T, Size>(name, layout);
-            }
+            // Collect unique topics then close each once.
+            std::vector<std::string> to_close;
+            for (auto &[topic, _] : subs_by_topic_)
+                to_close.push_back(topic);
+            for (auto &[topic, _] : pub_topics_)
+                if (subs_by_topic_.find(topic) == subs_by_topic_.end())
+                    to_close.push_back(topic);
+            for (auto &topic : to_close)
+                transport_->close(topic);
         }
 
-        Subscriber(const Subscriber &) = delete;
-        Subscriber &operator=(const Subscriber &) = delete;
+        IPC(const IPC &) = delete;
+        IPC &operator=(const IPC &) = delete;
 
-        void subscribe(std::function<void(const T &)> cb)
+        // ── Publish ─────────────────────────────────────────────────────────────
+
+        template <typename Msg>
+        bool publish(const std::string &topic, const Msg &msg)
         {
-            callback = std::move(cb);
-        }
-
-        // Returns true if an item was read; false if no new data.
-        // If the reader was lapped, it fast-forwards and counts losses.
-        bool readNext(T &item)
-        {
-            uint64_t writePos = layout->header.pos.load(std::memory_order_acquire);
-
-            // Fast-forward if writer lapped the reader.
-            if (writePos - readPos > Size)
+            // Open publisher on first call for this topic.
+            if (pub_topics_.find(topic) == pub_topics_.end())
             {
-                uint64_t missed = (writePos - readPos) - Size;
-                lostCount += missed;
-                readPos = writePos - Size;
+                if (!transport_->openPublisher(topic, Msg::kMsgHash,
+                                               static_cast<uint32_t>(Msg::kPayloadSize), ring_size_))
+                    return false;
+                pub_topics_[topic] = {Msg::kMsgHash,
+                                      static_cast<uint32_t>(Msg::kPayloadSize), 0};
             }
 
-            if (readPos >= writePos)
-            {
-                return false; // no new data
-            }
+            uint8_t buf[Msg::kPayloadSize];
+            umsg::bufferSpan span{buf, Msg::kPayloadSize};
+            if (!msg.encode(span))
+                return false;
+            if (!transport_->write(topic, buf, span.length))
+                return false;
 
-            item = layout->ring.buffer[readPos & (Size - 1)];
-            ++readPos;
+            ++pub_topics_[topic].messages_published;
             return true;
         }
 
-        // Pull-and-dispatch loop. Returns total lost so far.
-        uint64_t handle()
+        // ── Subscribe ───────────────────────────────────────────────────────────
+        // Msg and T are deduced from the callback — no explicit template needed.
+
+        template <typename Msg, typename T>
+        bool subscribe(const std::string &topic,
+                       void (T::*callback)(const Msg &), T *obj)
         {
-            T item;
-            while (readNext(item))
+            auto sub = std::make_unique<detail::Subscription<Msg, T>>(
+                topic, callback, obj);
+
+            // Apply pre-set queue capacity.
+            auto cap_it = queue_caps_.find(topic);
+            if (cap_it != queue_caps_.end())
+                sub->queue_capacity = cap_it->second;
+
+            // Open subscriber on transport (first time per topic).
+            if (subs_by_topic_.find(topic) == subs_by_topic_.end())
             {
-                if (callback)
+                if (!transport_->openSubscriber(topic, Msg::kMsgHash,
+                                                static_cast<uint32_t>(Msg::kPayloadSize), ring_size_))
+                    return false;
+            }
+
+            subs_by_topic_[topic].push_back(std::move(sub));
+            return true;
+        }
+
+        // ── Queue Capacity ──────────────────────────────────────────────────────
+
+        void setQueueCapacity(const std::string &topic, size_t capacity)
+        {
+            queue_caps_[topic] = capacity;
+            auto it = subs_by_topic_.find(topic);
+            if (it != subs_by_topic_.end())
+                for (auto &sub : it->second)
+                    sub->queue_capacity = capacity;
+        }
+
+        // ── Poll ────────────────────────────────────────────────────────────────
+
+        /// Block indefinitely until at least one message is dispatched.
+        void poll() { pollImpl(-1); }
+
+        /// Block up to timeout_ms (0 = non-blocking). Returns messages dispatched.
+        size_t poll(int timeout_ms) { return pollImpl(timeout_ms); }
+
+        // ── Discovery ───────────────────────────────────────────────────────────
+
+        std::vector<std::string> topics() { return transport_->topics(); }
+
+        std::optional<TopicInfo> info(const std::string &topic)
+        {
+            return transport_->info(topic);
+        }
+
+        // ── Statistics ──────────────────────────────────────────────────────────
+
+        std::optional<TopicStats> stats(const std::string &topic)
+        {
+            auto it = subs_by_topic_.find(topic);
+            if (it != subs_by_topic_.end() && !it->second.empty())
+            {
+                TopicStats s{};
+                auto ti = transport_->info(topic);
+                s.messages_published = ti ? ti->write_pos : 0;
+                for (auto &sub : it->second)
                 {
-                    callback(item);
+                    s.messages_received += sub->messages_received;
+                    s.messages_lost += sub->messages_lost;
+                    s.messages_dropped += sub->messages_dropped;
+                }
+                return s;
+            }
+            auto pit = pub_topics_.find(topic);
+            if (pit != pub_topics_.end())
+            {
+                TopicStats s{};
+                s.messages_published = pit->second.messages_published;
+                return s;
+            }
+            return std::nullopt;
+        }
+
+        uint64_t lostCount(const std::string &topic)
+        {
+            auto s = stats(topic);
+            return s ? s->messages_lost : 0;
+        }
+
+    private:
+        struct PubInfo
+        {
+            uint32_t msg_hash;
+            uint32_t slot_size;
+            uint64_t messages_published;
+        };
+
+        uint32_t ring_size_;
+        std::unique_ptr<Transport> transport_;
+
+        std::unordered_map<std::string,
+                           std::vector<std::unique_ptr<detail::SubscriptionBase>>>
+            subs_by_topic_;
+        std::unordered_map<std::string, PubInfo> pub_topics_;
+        std::unordered_map<std::string, size_t> queue_caps_;
+
+        std::vector<uint8_t> read_buf_; // reusable decode buffer
+
+        // ── poll implementation ─────────────────────────────────────────────────
+
+        size_t pollImpl(int timeout_ms)
+        {
+            // Non-blocking pass.
+            size_t n = dispatchAll();
+            if (n > 0 || timeout_ms == 0)
+                return n;
+
+            // Collect waitable fds from all subscribed topics.
+            std::vector<struct pollfd> pfds;
+            for (auto &[topic, _] : subs_by_topic_)
+            {
+                int fd = transport_->waitableFd(topic);
+                if (fd >= 0)
+                    pfds.push_back({fd, POLLIN, 0});
+            }
+            if (pfds.empty())
+                return 0;
+
+            int ret = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()),
+                             timeout_ms);
+            if (ret <= 0)
+                return 0; // timeout or error
+
+            // Drain signaled pipe fds.
+            for (auto &pfd : pfds)
+            {
+                if (pfd.revents & POLLIN)
+                {
+                    uint8_t tmp[256];
+                    while (::read(pfd.fd, tmp, sizeof(tmp)) > 0)
+                    {
+                    }
                 }
             }
-            return lostCount;
+
+            return dispatchAll();
+        }
+
+        size_t dispatchAll()
+        {
+            size_t dispatched = 0;
+
+            for (auto &[topic, subs] : subs_by_topic_)
+            {
+                if (subs.empty())
+                    continue;
+
+                uint32_t slot_sz = subs[0]->slot_size;
+                size_t cap = subs[0]->queue_capacity;
+
+                // Fast-forward if queue capacity is set.
+                if (cap > 0)
+                {
+                    uint64_t skipped = transport_->skipOld(topic, cap);
+                    if (skipped > 0)
+                        for (auto &sub : subs)
+                            sub->messages_dropped += skipped;
+                }
+
+                // Ensure read buffer is large enough.
+                if (read_buf_.size() < slot_sz)
+                    read_buf_.resize(slot_sz);
+
+                uint64_t lost = 0;
+                for (;;)
+                {
+                    size_t bytes = transport_->read(
+                        topic, read_buf_.data(), slot_sz, lost);
+                    if (bytes == 0)
+                        break;
+
+                    if (lost > 0)
+                        for (auto &sub : subs)
+                            sub->messages_lost += lost;
+
+                    for (auto &sub : subs)
+                        sub->dispatch(read_buf_.data(), bytes);
+
+                    ++dispatched;
+                }
+            }
+            return dispatched;
         }
     };
 
-    // Create or open a shared-memory ring buffer and return a typed pointer.
-    template <typename T, size_t Size>
-    ShmLayout<T, Size> *createOrOpenRingBuffer(const std::string &name)
+} // namespace FastIPC
+
+// ── Default transport ───────────────────────────────────────────────────────
+#include "fast_ipc_shm_transport.hpp"
+
+namespace FastIPC
+{
+
+    inline std::unique_ptr<Transport> createTransport(const std::string &provider)
     {
-        const size_t mapSize = sizeof(ShmLayout<T, Size>);
+        std::string scheme = provider;
+        auto pos = provider.find("://");
+        if (pos != std::string::npos)
+            scheme = provider.substr(0, pos);
 
-        // Try to create
-        int fd = ::shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0660);
-        bool created = false;
-        if (fd >= 0)
-        {
-            created = true;
-        }
-        else
-        {
-            if (errno != EEXIST)
-            {
-                throw std::runtime_error(std::string("shm_open failed for '") + name + "': " + std::strerror(errno));
-            }
-            // Open existing
-            fd = ::shm_open(name.c_str(), O_RDWR, 0660);
-            if (fd < 0)
-            {
-                throw std::runtime_error(std::string("shm_open existing failed for '") + name + "': " + std::strerror(errno));
-            }
-        }
+        if (scheme == "shm")
+            return std::make_unique<ShmTransport>();
 
-        // Size the segment on creation
-        if (created)
-        {
-            if (::ftruncate(fd, static_cast<off_t>(mapSize)) != 0)
-            {
-                int e = errno;
-                ::close(fd);
-                ::shm_unlink(name.c_str());
-                throw std::runtime_error(std::string("ftruncate failed: ") + std::strerror(e));
-            }
-        }
-
-        void *addr = ::mmap(nullptr, mapSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (addr == MAP_FAILED)
-        {
-            int e = errno;
-            ::close(fd);
-            if (created)
-            {
-                ::shm_unlink(name.c_str());
-            }
-            throw std::runtime_error(std::string("mmap failed: ") + std::strerror(e));
-        }
-
-        ::close(fd);
-
-        auto *layout = reinterpret_cast<ShmLayout<T, Size> *>(addr);
-
-        if (created)
-        {
-            // Initialize header
-            new (&layout->header) ControlHeader();
-            layout->header.version = kVersion;
-            layout->header.ring_size = static_cast<uint32_t>(Size);
-            layout->header.payload_size = static_cast<uint32_t>(sizeof(T));
-
-            // Initialize ring buffer
-            new (&layout->ring) AppendRingBuffer<T, Size>();
-
-            // Publish magic last (signals initialization complete)
-            layout->header.magic.store(kMagic, std::memory_order_release);
-        }
-        else
-        {
-            // Wait for initialization (simple spin with yield)
-            while (layout->header.magic.load(std::memory_order_acquire) != kMagic)
-            {
-                std::this_thread::yield();
-            }
-
-            // Validate compatibility
-            if (layout->header.version != kVersion)
-            {
-                throw std::runtime_error("Version mismatch: expected " + std::to_string(kVersion) +
-                                         ", got " + std::to_string(layout->header.version));
-            }
-            if (layout->header.ring_size != Size)
-            {
-                throw std::runtime_error("Ring size mismatch: expected " + std::to_string(Size) +
-                                         ", got " + std::to_string(layout->header.ring_size));
-            }
-            if (layout->header.payload_size != sizeof(T))
-            {
-                throw std::runtime_error("Payload size mismatch: expected " + std::to_string(sizeof(T)) +
-                                         ", got " + std::to_string(layout->header.payload_size));
-            }
-        }
-
-        layout->header.refs.fetch_add(1, std::memory_order_acq_rel);
-        return layout;
-    }
-
-    template <typename T, size_t Size>
-    void closeRingBuffer(const std::string &name, ShmLayout<T, Size> *layout)
-    {
-        if (!layout)
-            return;
-
-        const size_t mapSize = sizeof(ShmLayout<T, Size>);
-
-        // Unmap the shared memory
-        if (::munmap(reinterpret_cast<void *>(layout), mapSize) != 0)
-        {
-            int e = errno;
-            ::shm_unlink(name.c_str());
-            throw std::runtime_error(std::string("munmap failed: ") + std::strerror(e));
-        }
-
-        // Unlink the shm object
-        if (::shm_unlink(name.c_str()) != 0)
-        {
-            int e = errno;
-            if (e != ENOENT)
-            {
-                throw std::runtime_error(std::string("shm_unlink failed: ") + std::strerror(e));
-            }
-        }
+        throw std::invalid_argument("Unknown transport: '" + scheme + "'");
     }
 
 } // namespace FastIPC

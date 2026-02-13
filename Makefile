@@ -1,22 +1,17 @@
-CXX = g++
-CXXFLAGS = -std=c++17 -O3 -Wall -Wextra -pthread -march=native
-LDFLAGS = -pthread -lrt
+# FastIPC — top-level Makefile (delegates to benchmark/)
 
-TARGET = benchmark
-SRC = benchmark.cpp
+.PHONY: all clean benchmark run-pub run-sub
 
-all: $(TARGET)
+all: benchmark
 
-$(TARGET): $(SRC) fast_ipc.hpp
-	$(CXX) $(CXXFLAGS) $(SRC) -o $(TARGET) $(LDFLAGS)
+benchmark:
+	$(MAKE) -C benchmark
 
 clean:
-	rm -f $(TARGET)
-	rm -f /dev/shm/bench_topic
+	$(MAKE) -C benchmark clean
+
 run-pub:
-	./$(TARGET) pub bench_topic 10
+	$(MAKE) -C benchmark run-pub
 
 run-sub:
-	./$(TARGET) sub bench_topic 10
-
-.PHONY: all clean run-pub run-sub
+	$(MAKE) -C benchmark run-sub

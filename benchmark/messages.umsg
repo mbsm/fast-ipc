@@ -1,0 +1,9 @@
+// benchmark/messages.umsg
+// Schema for the benchmark message. Generate with:
+//   python3 /path/to/umsg_gen.py messages.umsg
+//
+struct BenchmarkMessage {
+    uint64_t seq;
+    uint64_t timestamp_ns;
+    uint8_t  payload[1008];
+};
