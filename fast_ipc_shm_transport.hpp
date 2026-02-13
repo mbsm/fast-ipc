@@ -2,6 +2,7 @@
 // ============================================================================
 // FastIPC — Shared-Memory Transport (`ShmTransport`)
 // POSIX shm ring buffer, pthread_mutex (process-shared, robust), flock lifecycle
+// Subscriber notification via eventfd (Linux).
 //
 // This header is included by fast_ipc.hpp — do not include directly.
 // ============================================================================
@@ -21,6 +22,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -126,22 +128,17 @@ namespace FastIPC
             st.read_pos = hdr->write_pos;
             pthread_mutex_unlock(&hdr->mtx);
 
-            // Create notification pipe (if not already created).
-            if (st.pipe_fds[0] < 0)
+            // Create eventfd + waiter thread for poll()-able notification.
+            if (st.event_fd < 0)
             {
-                if (::pipe(st.pipe_fds) != 0)
+                st.event_fd = ::eventfd(0, EFD_NONBLOCK | EFD_SEMAPHORE);
+                if (st.event_fd < 0)
                 {
                     detach(topic, st);
                     return false;
                 }
-                // Both ends non-blocking.
-                for (int i = 0; i < 2; ++i)
-                {
-                    int fl = ::fcntl(st.pipe_fds[i], F_GETFL);
-                    ::fcntl(st.pipe_fds[i], F_SETFL, fl | O_NONBLOCK);
-                }
 
-                // Launch waiter thread.
+                // Launch waiter thread: waits on shm condvar, signals eventfd.
                 st.last_seen_pos = st.read_pos;
                 st.waiter_running.store(true, std::memory_order_release);
                 st.waiter = std::thread(&ShmTransport::waiterLoop, this, &st);
@@ -260,7 +257,7 @@ namespace FastIPC
             auto it = states_.find(topic);
             if (it == states_.end())
                 return -1;
-            return it->second->pipe_fds[0]; // read-end of notification pipe
+            return it->second->event_fd; // eventfd for poll() notification
         }
 
         // ── close ───────────────────────────────────────────────────────────────
@@ -291,14 +288,11 @@ namespace FastIPC
                 st.waiter.join();
             }
 
-            // 2. Close pipe.
-            for (int i = 0; i < 2; ++i)
+            // 2. Close eventfd.
+            if (st.event_fd >= 0)
             {
-                if (st.pipe_fds[i] >= 0)
-                {
-                    ::close(st.pipe_fds[i]);
-                    st.pipe_fds[i] = -1;
-                }
+                ::close(st.event_fd);
+                st.event_fd = -1;
             }
 
             // 3. Clear publisher slot.
@@ -419,8 +413,8 @@ namespace FastIPC
             uint32_t slot_size = 0;
             uint64_t read_pos = 0;
 
-            // Notification pipe (subscriber only).
-            int pipe_fds[2] = {-1, -1};
+            // Subscriber notification (eventfd + waiter thread).
+            int event_fd = -1;
             std::thread waiter;
             std::atomic<bool> waiter_running{false};
             uint64_t last_seen_pos = 0;
@@ -631,7 +625,8 @@ namespace FastIPC
         }
 
         // ── waiter thread ───────────────────────────────────────────────────────
-        // Waits on the topic's condvar and signals the pipe when new data arrives.
+        // Waits on the shm condvar and signals the local eventfd when new data
+        // arrives — bridges cross-process condvar to a poll()-able fd.
 
         void waiterLoop(TopicState *st)
         {
@@ -648,7 +643,7 @@ namespace FastIPC
                 {
                     struct timespec ts;
                     clock_gettime(CLOCK_REALTIME, &ts);
-                    ts.tv_nsec += 100000000L; // 100 ms timeout
+                    ts.tv_nsec += 10000000L; // 10 ms safety timeout
                     if (ts.tv_nsec >= 1000000000L)
                     {
                         ts.tv_sec += 1;
@@ -657,7 +652,6 @@ namespace FastIPC
                     int r = pthread_cond_timedwait(&hdr->cond, &hdr->mtx, &ts);
                     if (r == EOWNERDEAD)
                         pthread_mutex_consistent(&hdr->mtx);
-                    // ETIMEDOUT is fine — just re-check the loop condition.
                 }
 
                 bool new_data = (hdr->write_pos != st->last_seen_pos);
@@ -666,12 +660,12 @@ namespace FastIPC
 
                 pthread_mutex_unlock(&hdr->mtx);
 
-                // Signal the pipe so poll() wakes up.
-                if (new_data && st->pipe_fds[1] >= 0)
+                // Signal the eventfd so poll() wakes up.
+                if (new_data && st->event_fd >= 0)
                 {
-                    uint8_t one = 1;
-                    ssize_t wr = ::write(st->pipe_fds[1], &one, 1);
-                    (void)wr; // non-blocking, EAGAIN is fine
+                    uint64_t one = 1;
+                    ssize_t wr = ::write(st->event_fd, &one, sizeof(one));
+                    (void)wr; // non-blocking; EAGAIN is fine
                 }
             }
         }

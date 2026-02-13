@@ -375,16 +375,14 @@ namespace FastIPC
                 return 0; // timeout or error
             }
 
-            // Drain signaled pipe fds.
-            static constexpr size_t kPipeDrainBufSize = 256;
+            // Drain signaled eventfds.
             for (auto &pfd : pfds)
             {
                 if ((pfd.revents & POLLIN) != 0)
                 {
-                    uint8_t tmp[kPipeDrainBufSize];
-                    while (::read(pfd.fd, tmp, sizeof(tmp)) > 0)
-                    {
-                    }
+                    uint64_t val = 0;
+                    ssize_t rd = ::read(pfd.fd, &val, sizeof(val));
+                    (void)rd;
                 }
             }
 
